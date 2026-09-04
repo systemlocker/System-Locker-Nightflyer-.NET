@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PackageId>SystemLocker.Nightflyer</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>System Locker</Authors>
+    <Description>Official System Locker Nightflyer client for offline authorization leases.</Description>
+    <PackageProjectUrl>https://github.com/systemlocker/System-Locker-Nightflyer-NET</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/systemlocker/System-Locker-Nightflyer-NET</RepositoryUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Link="README.md" />
+  </ItemGroup>
+</Project>
