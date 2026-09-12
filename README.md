@@ -34,9 +34,10 @@ else if (result.ShouldPromptForKey)
 ```
 
 For a Windows persistent session, use OpenPersistent with a
-WindowsDpapiStateStore. It protects the installation key, lease, time
-checkpoint, retained license key, accepted signing keys, and status high-water
-marks together with per-user DPAPI and atomically replaces each record. The
+WindowsDpapiStateStore. State is protected with per-user DPAPI, atomically
+replaced, and signed by the separately stored, non-exportable CNG installation
+key. The record contains the lease, time checkpoint, retained license key,
+authenticated signing-key transition history, and status high-water marks. The
 retained key lets an inactive installation request a fresh lease without asking
 the user to type it again. Nightflyer erases it only after the server returns
 the definitive `KEY_NOT_FOUND` result. On macOS and Linux,
@@ -82,8 +83,8 @@ available for any application that needs more control over the process.
 - Exact lease, status, and transition profiles; a status or decision cannot be
   substituted for a lease.
 - Request-JTI, system, installation-thumbprint, expiry, and key-transition checks.
-- Persisted generation/status/keyset high-water marks, revocation enforcement,
-  per-boot effective-time checks, and protected rollback checkpoints.
+- Installation-key-signed state, replayable server-signed key transitions,
+  persisted high-water marks, revocation enforcement, and per-boot time checks.
 - A renewal state machine with cross-process installation coordination,
   terminal end tombstones, and offline-on-network-failure behavior.
 
@@ -94,20 +95,29 @@ traveling. During the same OS boot, lease time advances from verified server
 UTC using an elapsed-time clock that includes sleep. Time-zone changes and
 wall-clock corrections do not shorten or extend the signed lease lifetime.
 
-After a reboot, the default policy permits offline use when UTC is consistent
-with the protected time checkpoint and the lease has not expired. A clock
-rollback that cannot be verified requires an online check; set
-`RequireOnlineAfterReboot` to require one after every reboot instead. A
-successful signed online response repairs a bad local time checkpoint but
-does not extend an existing lease's signed expiry. If the OS cannot provide a
-boot identifier, reopening the application uses the same conservative UTC
-checks as a reboot.
+After a reboot, a persisted lease remains usable by default when UTC is
+consistent with the installation-key-signed high-water checkpoint. This keeps
+normal restarts and time-zone changes offline while rejecting a simple clock
+rollback. Set `RequireOnlineAfterReboot = true` when a deployment prefers the
+stronger policy of requiring one signed online response after every OS boot.
+Software-only storage cannot detect every coordinated rollback of both an old
+signed state snapshot and the OS clock. A successful signed online response
+repairs a bad local time checkpoint but does not extend an existing lease's
+signed expiry. Memory-only sessions are not persisted across application or OS
+restarts.
 
 ## Security addendum
 
-Pinned server keys are a developer-provided trust root. The session accepts a
-new key only through a signed transition from a previously trusted key, persists
-the key/status/generation high-water marks, and rejects revoked keys, devices,
+> [!WARNING]
+> Watch this repository (Watch → Custom → Releases) and update your
+> dependency when a release ships: releases regularly add security
+> enhancements.
+
+Pinned server keys are a developer-provided trust root. The session persists
+the signed transition chain rather than a derived key-ring snapshot, then
+replays it from those roots on every open. Version 3 state is migrated by
+retaining only the installation identity and stored license credential; cached
+authorization is reacquired online. The session rejects revoked keys, devices,
 grants, rollback, and stale leases. It uses the signed server-time anchor plus a
 suspend-aware monotonic clock within a boot. Nightflyer cannot immediately
 revoke a device that is offline, and even though it increases resilience to

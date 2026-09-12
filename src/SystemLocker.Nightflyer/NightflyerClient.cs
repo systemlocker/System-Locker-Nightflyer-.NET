@@ -91,6 +91,7 @@ public sealed partial class NightflyerClient : IDisposable
     private readonly bool _ownsTransport;
     private readonly Uri _requestOrigin;
     private readonly Uri _issuerOrigin;
+    private readonly Dictionary<string, byte[]> _rootKeys = new(StringComparer.Ordinal);
     private Dictionary<string, byte[]> _keys = new(StringComparer.Ordinal);
     private bool _disposed;
 
@@ -106,7 +107,9 @@ public sealed partial class NightflyerClient : IDisposable
         {
             if (!ProtocolValidation.IsKid(kid))
                 throw new NightflyerException(NightflyerFailure.Configuration, "Every trusted signing key ID must be a 26-character Crockford ULID.");
-            _keys.Add(kid, Base64Url.Decode(encoded, 32));
+            var decoded = Base64Url.Decode(encoded, 32);
+            _rootKeys.Add(kid, decoded);
+            _keys.Add(kid, decoded.ToArray());
         }
         if (_keys.Count == 0)
             throw new NightflyerException(NightflyerFailure.Configuration, "At least one pinned Nightflyer signing key is required.");
@@ -226,6 +229,28 @@ public sealed partial class NightflyerClient : IDisposable
 
     internal NightflyerStatus VerifyCachedStatus(string compact, Lease? lease) =>
         VerifyStatus(compact, null, lease, _keys);
+
+    // Persistent state carries the server-signed derivation path, never a
+    // mutable snapshot of the resulting trust ring. Replaying from the
+    // application roots makes every additional key prove its provenance.
+    internal void RestoreTrustedSigningKeyTransitions(IReadOnlyList<string> transitions, long expectedSequence)
+    {
+        var workingKeys = _rootKeys.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal);
+        long sequence = 0;
+        try
+        {
+            foreach (var transition in transitions)
+                sequence = ApplyTransition(transition, sequence, workingKeys);
+        }
+        catch (NightflyerException exception) when (exception.Failure is NightflyerFailure.InvalidToken or NightflyerFailure.InvalidSignature)
+        {
+            throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent signing-key transition history is not authentic.");
+        }
+
+        if (sequence != expectedSequence)
+            throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent signing-key transition history does not match its high-water mark.");
+        _keys = workingKeys;
+    }
 
     internal async Task<NightflyerResponse> SendPreparedAsync(
         PreparedNightflyerRequest prepared,

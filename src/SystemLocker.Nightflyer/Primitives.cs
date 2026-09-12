@@ -179,11 +179,16 @@ public sealed class NightflyerConfig
     public required string SystemId { get; init; }
     public string BaseUrl { get; init; } = "https://systemlocker.net";
     public string ExpectedIssuer { get; init; } = "https://systemlocker.net";
-    public string SdkVersion { get; init; } = "0.1.0";
+    public string SdkVersion { get; init; } = "0.2.0";
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
     public int IdempotentTransportRetries { get; init; } = 1;
     public TimeSpan InstallationLockTimeout { get; init; } = TimeSpan.FromSeconds(5);
-    public bool RequireOnlineAfterReboot { get; init; }
+    /// <summary>
+    /// Requires a signed online response before a persisted lease can be used
+    /// after the OS boot changes. Enable this stricter policy when its added
+    /// snapshot-replay resistance is worth requiring connectivity after reboot.
+    /// </summary>
+    public bool RequireOnlineAfterReboot { get; init; } = false;
     public INightflyerClock Clock { get; init; } = SystemNightflyerClock.Instance;
 
     // The key ring is a local trust root. Never populate it from an unsigned response.
@@ -220,6 +225,7 @@ public interface INightflyerTransport
 
 public sealed class DefaultNightflyerTransport : INightflyerTransport, IDisposable
 {
+    private const int MaxResponseBytes = 1024 * 1024;
     private readonly HttpClient _http;
 
     public DefaultNightflyerTransport(TimeSpan timeout, string userAgent)
@@ -245,18 +251,38 @@ public sealed class DefaultNightflyerTransport : INightflyerTransport, IDisposab
             foreach (var pair in headers) request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
 
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (response.Content.Headers.ContentLength is > MaxResponseBytes)
+                return new HttpExchange((int)response.StatusCode, [], "response body exceeds 1 MiB limit");
+
+            var responseBody = await ReadBoundedBodyAsync(response.Content, cancellationToken).ConfigureAwait(false);
             var responseHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var pair in response.Headers) responseHeaders[pair.Key] = string.Join(",", pair.Value);
             foreach (var pair in response.Content.Headers) responseHeaders[pair.Key] = string.Join(",", pair.Value);
             return new HttpExchange(
                 (int)response.StatusCode,
-                await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false),
+                responseBody,
                 Headers: responseHeaders);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or IOException)
         {
             return new HttpExchange(0, [], exception.Message);
         }
+    }
+
+    internal static async Task<byte[]> ReadBoundedBodyAsync(HttpContent content, CancellationToken cancellationToken)
+    {
+        await using var input = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        await using var output = new MemoryStream();
+        var buffer = new byte[81920];
+        for (;;)
+        {
+            var count = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (count == 0) break;
+            if (count > MaxResponseBytes - output.Length)
+                throw new InvalidDataException("response body exceeds 1 MiB limit");
+            await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+        }
+        return output.ToArray();
     }
 
     public void Dispose() => _http.Dispose();

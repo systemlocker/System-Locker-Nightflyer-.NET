@@ -262,7 +262,8 @@ public sealed class WindowsDpapiStateStore : INightflyerStateStore, INightflyerS
 
 public sealed class NightflyerAuthorizationSession : IDisposable
 {
-    private const int StateVersion = 3;
+    private const int StateVersion = 4;
+    private const int LegacyStateVersion = 3;
     private const int LockPollMilliseconds = 50;
     private static readonly ConcurrentDictionary<string, byte> MemoryOwners = new(StringComparer.Ordinal);
     private static readonly JsonSerializerOptions StateJson = new()
@@ -295,7 +296,10 @@ public sealed class NightflyerAuthorizationSession : IDisposable
         PersistedState state,
         INightflyerTransport? transport)
     {
-        _config = config;
+        // Snapshot the application's roots. A mutable dictionary supplied by
+        // the caller must not be able to redefine trust during a later reload.
+        _config = CreateClientConfig(config,
+            config.TrustedSigningKeys.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal));
         _key = key;
         _ownsKey = ownsKey;
         _keyProvider = keyProvider;
@@ -303,7 +307,8 @@ public sealed class NightflyerAuthorizationSession : IDisposable
         _persistent = store is not null;
         _state = state;
         _transport = transport;
-        _client = new NightflyerClient(CreateClientConfig(config, state.TrustedSigningKeys), key, transport);
+        _client = new NightflyerClient(_config, key, transport);
+        _client.RestoreTrustedSigningKeyTransitions(state.KeyTransitions, state.KeysetSequence);
 
         _installationLockName = LockName("Installation", config.SystemId, key.Thumbprint);
         _installationMutex = new Mutex(false, _installationLockName);
@@ -391,13 +396,16 @@ public sealed class NightflyerAuthorizationSession : IDisposable
                 try
                 {
                     state = DeserializeState(bytes);
-                    ValidateLoadedState(config, state);
+                    var migratedLegacyState = state.Version == LegacyStateVersion;
+                    state = UpgradeLegacyState(config, state);
+                    ValidateLoadedState(config, state, requireSignature: !migratedLegacyState);
                     handle = keyProvider.Load(config.SystemId, state.InstallationKeyReference);
                     if (!FixedAsciiEquals(handle.Key.Thumbprint, state.InstallationThumbprint))
                     {
                         if (handle.Key is IDisposable disposable) disposable.Dispose();
                         throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent state belongs to another installation key.");
                     }
+                    if (!migratedLegacyState) VerifyStateSignature(state, handle.Key);
                 }
                 finally { CryptographicOperations.ZeroMemory(bytes); }
             }
@@ -726,8 +734,22 @@ public sealed class NightflyerAuthorizationSession : IDisposable
             return;
         }
 
+        var acceptedTransitions = _state.KeyTransitions.Concat(response.KeyTransitions).ToList();
+        try
+        {
+            // ProcessResponse already authenticated the new transitions. Replay
+            // the complete persisted history as a second invariant so a status
+            // cannot advance the saved keyset high-water mark without carrying
+            // the derivation material needed after restart.
+            _client.RestoreTrustedSigningKeyTransitions(acceptedTransitions, response.KeysetSequence);
+        }
+        catch
+        {
+            _client.RestoreTrustedSigningKeyTransitions(_state.KeyTransitions, _state.KeysetSequence);
+            throw;
+        }
+        _state.KeyTransitions = acceptedTransitions;
         _state.KeysetSequence = response.KeysetSequence;
-        _state.TrustedSigningKeys = _client.ExportTrustedSigningKeys().ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
 
         if (response.Lease is not null)
         {
@@ -1041,34 +1063,23 @@ public sealed class NightflyerAuthorizationSession : IDisposable
         try
         {
             var reloaded = DeserializeState(bytes);
-            ValidateLoadedState(_config, reloaded);
+            var migratedLegacyState = reloaded.Version == LegacyStateVersion;
+            reloaded = UpgradeLegacyState(_config, reloaded);
+            ValidateLoadedState(_config, reloaded, requireSignature: !migratedLegacyState);
             if (!FixedAsciiEquals(reloaded.InstallationThumbprint, _key.Thumbprint)
                 || !FixedAsciiEquals(reloaded.InstallationKeyReference, _state.InstallationKeyReference))
                 throw new NightflyerException(NightflyerFailure.InvalidState, "Shared state belongs to another installation key.");
-
-            NightflyerClient verifier;
-            if (DictionariesEqual(reloaded.TrustedSigningKeys, _state.TrustedSigningKeys))
-            {
-                verifier = _client;
-            }
-            else
-            {
-                verifier = new NightflyerClient(CreateClientConfig(_config, reloaded.TrustedSigningKeys), _key, _transport);
-            }
+            if (!migratedLegacyState) VerifyStateSignature(reloaded, _key);
 
             try
             {
-                VerifyRuntimeState(reloaded, verifier);
-                if (!ReferenceEquals(verifier, _client))
-                {
-                    _client.Dispose();
-                    _client = verifier;
-                }
+                _client.RestoreTrustedSigningKeyTransitions(reloaded.KeyTransitions, reloaded.KeysetSequence);
+                VerifyRuntimeState(reloaded, _client);
                 _state = reloaded;
             }
             catch
             {
-                if (!ReferenceEquals(verifier, _client)) verifier.Dispose();
+                _client.RestoreTrustedSigningKeyTransitions(_state.KeyTransitions, _state.KeysetSequence);
                 throw;
             }
         }
@@ -1102,9 +1113,71 @@ public sealed class NightflyerAuthorizationSession : IDisposable
     {
         if (!_persistent) return;
         _state.LastKnownGoodUnix = Math.Max(_state.LastKnownGoodUnix, EffectiveNow().ToUnixTimeSeconds());
+        var unsigned = SerializeUnsignedState(_state);
+        try
+        {
+            var signature = _key.Sign(unsigned);
+            try
+            {
+                if (signature.Length != 64)
+                    throw new NightflyerException(NightflyerFailure.LocalFailure, "The installation key returned an invalid P-256 state signature.");
+                _state.StateSignature = Base64Url.Encode(signature);
+            }
+            finally { CryptographicOperations.ZeroMemory(signature); }
+        }
+        finally { CryptographicOperations.ZeroMemory(unsigned); }
         var bytes = JsonSerializer.SerializeToUtf8Bytes(_state, StateJson);
         try { AccessProtectedStorage(() => _store!.Save(bytes)); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    private static byte[] SerializeUnsignedState(PersistedState state)
+    {
+        var signature = state.StateSignature;
+        state.StateSignature = null;
+        try { return JsonSerializer.SerializeToUtf8Bytes(state, StateJson); }
+        finally { state.StateSignature = signature; }
+    }
+
+    private static void VerifyStateSignature(PersistedState state, IInstallationKey key)
+    {
+        try
+        {
+            var signature = Base64Url.Decode(state.StateSignature!, 64);
+            var unsigned = SerializeUnsignedState(state);
+            try
+            {
+                using var document = JsonDocument.Parse(key.PublicJwk);
+                var jwk = document.RootElement;
+                if (jwk.ValueKind != JsonValueKind.Object || jwk.GetProperty("kty").GetString() != "EC" || jwk.GetProperty("crv").GetString() != "P-256")
+                    throw new CryptographicException("Installation key is not P-256.");
+                var parameters = new ECParameters
+                {
+                    Curve = ECCurve.NamedCurves.nistP256,
+                    Q = new ECPoint
+                    {
+                        X = Base64Url.Decode(jwk.GetProperty("x").GetString()!, 32),
+                        Y = Base64Url.Decode(jwk.GetProperty("y").GetString()!, 32),
+                    },
+                };
+                using var verifier = ECDsa.Create(parameters);
+                if (!verifier.VerifyData(unsigned, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+                    throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent Nightflyer state signature is invalid.");
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(unsigned);
+                CryptographicOperations.ZeroMemory(signature);
+            }
+        }
+        catch (NightflyerException exception) when (exception.Failure != NightflyerFailure.InvalidState)
+        {
+            throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent Nightflyer state signature is invalid.");
+        }
+        catch (Exception exception) when (exception is CryptographicException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent Nightflyer state signature is invalid.");
+        }
     }
 
     private static T AccessProtectedStorage<T>(Func<T> operation)
@@ -1164,7 +1237,6 @@ public sealed class NightflyerAuthorizationSession : IDisposable
             SystemId = config.SystemId,
             InstallationThumbprint = key.Thumbprint,
             InstallationKeyReference = reference,
-            TrustedSigningKeys = config.TrustedSigningKeys.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
             LastKnownGoodUnix = now,
             WallAtAnchorUnix = now,
             AnchorMonotonicMilliseconds = config.Clock.MonotonicMilliseconds,
@@ -1186,13 +1258,60 @@ public sealed class NightflyerAuthorizationSession : IDisposable
         TrustedSigningKeys = keys,
     };
 
-    private static void ValidateLoadedState(NightflyerConfig config, PersistedState state)
+    private static PersistedState UpgradeLegacyState(NightflyerConfig config, PersistedState state)
+    {
+        if (state.Version != LegacyStateVersion) return state;
+        if (state.LegacyTrustedSigningKeys is null || state.LegacyTrustedSigningKeys.Count == 0)
+            throw new NightflyerException(NightflyerFailure.InvalidState, "Legacy persistent state does not contain its original trust roots.");
+        foreach (var (kid, key) in config.TrustedSigningKeys)
+        {
+            if (!state.LegacyTrustedSigningKeys.TryGetValue(kid, out var saved) || !FixedAsciiEquals(key, saved))
+                throw new NightflyerException(NightflyerFailure.InvalidState, "Legacy persistent state no longer contains the application's pinned trust root.");
+        }
+
+        // Version 3 saved only the expanded key ring, so transitioned keys have
+        // no authenticated provenance to replay. Preserve the installation and
+        // retained credential, but deliberately require fresh online authority.
+        var now = config.Clock.UtcNow.ToUnixTimeSeconds();
+        state.Version = StateVersion;
+        state.LegacyTrustedSigningKeys = null;
+        state.KeyTransitions = [];
+        state.AuthorizationId = "";
+        state.LeaseCompact = null;
+        state.StatusCompact = null;
+        state.Lease = null;
+        state.Status = null;
+        state.StatusSequence = 0;
+        state.KeysetSequence = 0;
+        state.HighestGeneration = 0;
+        state.MinimumGeneration = 0;
+        state.LastKnownGoodUnix = now;
+        state.ServerAnchorUnix = 0;
+        state.WallAtAnchorUnix = now;
+        state.AnchorMonotonicMilliseconds = Math.Max(0, config.Clock.MonotonicMilliseconds);
+        state.BootIdentifier = config.Clock.BootIdentifier;
+        state.NextRetryUnix = 0;
+        state.RetryFailures = 0;
+        state.Ending = false;
+        state.Ended = false;
+        state.Revoked = false;
+        state.ClockUntrusted = false;
+        state.ServerDeclaredExpired = false;
+        state.PendingEnd = null;
+        return state;
+    }
+
+    private static void ValidateLoadedState(NightflyerConfig config, PersistedState state, bool requireSignature = true)
     {
         if (state.Version != StateVersion
             || state.SystemId != config.SystemId
             || string.IsNullOrWhiteSpace(state.InstallationKeyReference)
             || string.IsNullOrWhiteSpace(state.InstallationThumbprint)
-            || state.TrustedSigningKeys.Count == 0
+            || state.LegacyTrustedSigningKeys is not null
+            || state.KeyTransitions is null
+            || state.KeyTransitions.Count > 1024
+            || state.KeyTransitions.Any(value => string.IsNullOrWhiteSpace(value) || Encoding.UTF8.GetByteCount(value) > 65_536)
+            || (requireSignature && string.IsNullOrWhiteSpace(state.StateSignature))
             || state.StatusSequence < 0
             || state.KeysetSequence < 0
             || state.HighestGeneration < 0
@@ -1213,10 +1332,10 @@ public sealed class NightflyerAuthorizationSession : IDisposable
             || (state.Ended && state.Revoked))
             throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent Nightflyer state is corrupt or belongs to another system.");
         Base64Url.Decode(state.InstallationThumbprint, 32);
-        foreach (var (kid, key) in config.TrustedSigningKeys)
+        if (state.StateSignature is not null)
         {
-            if (!state.TrustedSigningKeys.TryGetValue(kid, out var saved) || !FixedAsciiEquals(key, saved))
-                throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent state no longer contains the application's pinned trust root.");
+            try { Base64Url.Decode(state.StateSignature, 64); }
+            catch (NightflyerException) { throw new NightflyerException(NightflyerFailure.InvalidState, "Persistent Nightflyer state signature is invalid."); }
         }
     }
 
@@ -1241,9 +1360,6 @@ public sealed class NightflyerAuthorizationSession : IDisposable
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{purpose}:{systemId}:{identity}"));
         return $"SystemLocker.Nightflyer.{Convert.ToHexString(bytes)}";
     }
-
-    private static bool DictionariesEqual(IReadOnlyDictionary<string, string> left, IReadOnlyDictionary<string, string> right) =>
-        left.Count == right.Count && left.All(pair => right.TryGetValue(pair.Key, out var value) && FixedAsciiEquals(pair.Value, value));
 
     private static bool FixedAsciiEquals(string left, string right)
     {
@@ -1331,7 +1447,12 @@ public sealed class NightflyerAuthorizationSession : IDisposable
         public string InstallationKeyReference { get; set; } = "";
         public string AuthorizationId { get; set; } = "";
         public string? StoredLicenseKey { get; set; }
-        public Dictionary<string, string> TrustedSigningKeys { get; set; } = new(StringComparer.Ordinal);
+        public List<string> KeyTransitions { get; set; } = [];
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? StateSignature { get; set; }
+        [JsonPropertyName("TrustedSigningKeys")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Dictionary<string, string>? LegacyTrustedSigningKeys { get; set; }
         public string? LeaseCompact { get; set; }
         public string? StatusCompact { get; set; }
         public long StatusSequence { get; set; }
