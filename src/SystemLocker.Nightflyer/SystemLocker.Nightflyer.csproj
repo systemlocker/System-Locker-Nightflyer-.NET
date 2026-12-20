@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageId>SystemLocker.Nightflyer</PackageId>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Authors>System Locker</Authors>
     <Description>Official System Locker Nightflyer client for offline authorization leases.</Description>
     <PackageProjectUrl>https://github.com/systemlocker/System-Locker-Nightflyer-NET</PackageProjectUrl>
