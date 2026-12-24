@@ -9,8 +9,10 @@
     <Version>0.3.1</Version>
     <Authors>System Locker</Authors>
     <Description>Official System Locker Nightflyer client for offline authorization leases.</Description>
-    <PackageProjectUrl>https://github.com/systemlocker/System-Locker-Nightflyer-NET</PackageProjectUrl>
+    <PackageProjectUrl>https://systemlocker.net/solutions/offline-software-licensing</PackageProjectUrl>
     <RepositoryUrl>https://github.com/systemlocker/System-Locker-Nightflyer-NET</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>licensing;offline-licensing;software-licensing;authentication;ed25519;systemlocker</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

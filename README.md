@@ -1,9 +1,13 @@
 # System Locker Nightflyer — .NET
 
-Official .NET 8+ client for System Locker Nightflyer, an offline authorization
-lease protocol for desktop software. Nightflyer proves possession of an
+Official .NET 8+ client for [System Locker Nightflyer](https://systemlocker.net/documentation/nightflyer), an
+[offline authorization lease protocol](https://systemlocker.net/solutions/offline-software-licensing)
+for desktop software. Nightflyer proves possession of an
 installation P-256 key on every request and accepts only Ed25519-signed
 leases, statuses, decisions, and key transitions from locally pinned keys.
+
+For an overview of .NET packaging, hardware binding, and online vs. offline
+licensing options, see the [C# and .NET Software Licensing guide](https://systemlocker.net/solutions/csharp-dotnet-licensing).
 
 ## Install
 
@@ -105,6 +109,13 @@ signed state snapshot and the OS clock. A successful signed online response
 repairs a bad local time checkpoint but does not extend an existing lease's
 signed expiry. Memory-only sessions are not persisted across application or OS
 restarts.
+
+## Documentation
+
+- [Nightflyer API Reference](https://systemlocker.net/documentation/nightflyer): lease lifecycle, key rotation, status checks, and protocol specification
+- [Offline Software Licensing](https://systemlocker.net/solutions/offline-software-licensing): how signed, device-bound offline leases work in production
+- [C# and .NET Software Licensing](https://systemlocker.net/solutions/csharp-dotnet-licensing): integrating Nightflyer, Bedrock, and SL-HWID in .NET 8+ apps
+- [SL-HWID Integration Guide](https://systemlocker.net/documentation/sl-hwid): generating a fault-tolerant hardware identifier for `NightflyerBinding`
 
 ## Security addendum
 
